@@ -4,14 +4,6 @@ const USER = "maxkunc";
 const TIMEZONE = "Europe/Prague";
 const TILE_COLORS = ["blue", "mint", "salmon", "black", "purple", "yellow"];
 
-// Shown immediately and kept if the GitHub API is unreachable or rate-limited.
-const FALLBACK = ["apalucha", "psjgtools", "vinotekaumazlika", "zitnyeu"].map((name) => ({
-  name,
-  description: "",
-  url: `https://${USER}.github.io/${name}/`,
-  pushedAt: null,
-}));
-
 // Picks a 3D emoji for a repo: by keyword first, otherwise a stable pick from the name.
 const KEYWORDS = [
   [/vino|wine/, "wine"],
@@ -23,12 +15,27 @@ const KEYWORDS = [
 ];
 const POOL = ["globe", "sparkles", "puzzle", "palette", "bulb", "package", "alien", "laptop", "phone"];
 
-function emojiFor(name) {
-  const n = name.toLowerCase();
-  for (const [re, e] of KEYWORDS) if (re.test(n)) return e;
-  let h = 0;
-  for (const c of n) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return POOL[h % POOL.length];
+// Keyword match first; otherwise a stable pick from the name, skipping icons already used.
+function assignEmojis(names) {
+  const used = new Set();
+  const out = {};
+  const rest = [];
+  for (const name of names) {
+    const hit = KEYWORDS.find(([re]) => re.test(name.toLowerCase()));
+    if (hit) {
+      out[name] = hit[1];
+      used.add(hit[1]);
+    } else rest.push(name);
+  }
+  for (const name of rest) {
+    let h = 0;
+    for (const c of name.toLowerCase()) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+    let i = h % POOL.length;
+    for (let n = 0; n < POOL.length && used.has(POOL[i]); n++) i = (i + 1) % POOL.length;
+    out[name] = POOL[i];
+    used.add(POOL[i]);
+  }
+  return out;
 }
 
 function toProject(repo) {
@@ -38,27 +45,51 @@ function toProject(repo) {
   return { name: repo.name, description: repo.description || "", url, pushedAt: repo.pushed_at };
 }
 
+const isPagesRepo = (r) => r.has_pages && !r.archived && r.name.toLowerCase() !== `${USER}.github.io`;
+
+// Live list from the GitHub API; if that fails (it allows 60 requests an hour per network),
+// the snapshot the deploy workflow saves to /repos.json.
+async function loadRepos(signal) {
+  try {
+    const r = await fetch(`https://api.github.com/users/${USER}/repos?per_page=100&sort=updated`, { signal });
+    if (r.ok) return await r.json();
+  } catch (e) {
+    if (signal.aborted) throw e;
+  }
+  const r = await fetch("/repos.json", { signal, cache: "no-store" });
+  return r.ok ? r.json() : [];
+}
+
+// GitHub can still report Pages as on after a site is unpublished, so check that the site
+// itself responds. Sites under this origin can be checked directly; others are trusted.
+async function isLive(project, signal) {
+  const url = new URL(project.url);
+  if (url.origin !== window.location.origin) return true;
+  try {
+    const r = await fetch(url.pathname, { method: "HEAD", cache: "no-store", signal });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
 function useGitHub() {
-  const [state, setState] = useState({ projects: FALLBACK, publicRepos: null });
+  // projects is null while loading
+  const [state, setState] = useState({ projects: null, publicRepos: null });
 
   useEffect(() => {
     const ctrl = new AbortController();
-    const get = (path) =>
-      fetch(`https://api.github.com/${path}`, { signal: ctrl.signal }).then((r) =>
-        r.ok ? r.json() : Promise.reject(r.status)
-      );
-
-    get(`users/${USER}/repos?per_page=100&sort=updated`)
-      .then((repos) => {
-        const pages = repos
-          .filter((r) => r.has_pages && !r.archived && r.name.toLowerCase() !== `${USER}.github.io`)
-          .sort((a, b) => a.name.localeCompare(b.name))
-          .map(toProject);
-        if (pages.length) setState((s) => ({ ...s, projects: pages }));
-        setState((s) => ({ ...s, publicRepos: repos.length }));
-      })
-      .catch(() => {});
-
+    (async () => {
+      const repos = await loadRepos(ctrl.signal);
+      const candidates = repos.filter(isPagesRepo).map(toProject);
+      const live = await Promise.all(candidates.map((p) => isLive(p, ctrl.signal)));
+      const projects = candidates
+        .filter((_, i) => live[i])
+        .sort((a, b) => a.name.localeCompare(b.name));
+      setState({ projects, publicRepos: repos.length || null });
+    })().catch(() => {
+      if (!ctrl.signal.aborted) setState({ projects: [], publicRepos: null });
+    });
     return () => ctrl.abort();
   }, []);
 
@@ -124,12 +155,12 @@ function Nav() {
   );
 }
 
-function Hero({ count, latest }) {
+function Hero({ count, loading, latest }) {
   return (
     <section className="card yellow hero">
       <div className="row-between">
         <span className="chip dark">
-          <i className="dot" /> {count} sites live now
+          <i className="dot" /> {loading ? "checking sites…" : `${count} ${count === 1 ? "site" : "sites"} live now`}
         </span>
         <span className="label">{USER}.github.io</span>
       </div>
@@ -258,12 +289,12 @@ function ClockCard({ publicRepos }) {
   );
 }
 
-function SiteTile({ project, index }) {
+function SiteTile({ project, index, emoji }) {
   const color = TILE_COLORS[index % TILE_COLORS.length];
   return (
     <a className={`card tile ${color}`} href={project.url} style={{ "--len": project.name.length }}>
       <span className="label">Site {String(index + 1).padStart(2, "0")}</span>
-      <Emoji name={emojiFor(project.name)} className="tile-emoji" />
+      <Emoji name={emoji} className="tile-emoji" />
       <div className="tile-text">
         <span className="tile-name">{project.name}</span>
         <span className="tile-open">{project.description || "open site"} ↗</span>
@@ -273,20 +304,33 @@ function SiteTile({ project, index }) {
 }
 
 export default function App() {
-  const { projects, publicRepos } = useGitHub();
+  const { projects: loaded, publicRepos } = useGitHub();
+  const loading = loaded === null;
+  const projects = loaded ?? [];
+  const emojis = assignEmojis(projects.map((p) => p.name));
   const latest = [...projects].sort((a, b) => (b.pushedAt || "").localeCompare(a.pushedAt || ""))[0];
 
   return (
     <div className="page">
       <Nav />
       <main className="bento">
-        <Hero count={projects.length} latest={latest} />
+        <Hero count={projects.length} loading={loading} latest={latest} />
         <LatestDeploy latest={latest} />
         <CodeCard projects={projects} />
         <ClockCard publicRepos={publicRepos} />
         <section className="sites" id="sites" aria-label="Sites">
+          {loading &&
+            TILE_COLORS.slice(0, 4).map((c) => <div key={c} className={`card tile ${c} skeleton`} aria-hidden="true" />)}
+          {!loading && projects.length === 0 && (
+            <div className="card tile blue">
+              <span className="label">No sites</span>
+              <div className="tile-text">
+                <span className="tile-open">Nothing is live on GitHub Pages right now.</span>
+              </div>
+            </div>
+          )}
           {projects.map((p, i) => (
-            <SiteTile key={p.name} project={p} index={i} />
+            <SiteTile key={p.name} project={p} index={i} emoji={emojis[p.name]} />
           ))}
         </section>
       </main>
